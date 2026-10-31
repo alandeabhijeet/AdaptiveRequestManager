@@ -1,7 +1,7 @@
 import asyncio
 import os
 import time
-import pustil
+import psutil
 from typing import Optional
 from adaptive.config import AdaptiveConfig
 from adaptive.monitoring.models import MetricsSnapshot

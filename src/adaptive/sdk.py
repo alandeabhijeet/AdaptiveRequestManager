@@ -16,7 +16,7 @@ class Adaptive:
 
     def __init__(self, config: Optional[AdaptiveConfig] = None) -> None:
         self.config = config or AdaptiveConfig()
-        self.state = ApplicationState(self.config)
+        self.state = ApplicationState()
         self.sampler = BackgroundSampler(self.state, self.config)
 
     def instrument(self, app: FastAPI) -> None:

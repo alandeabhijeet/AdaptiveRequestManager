@@ -20,21 +20,21 @@ class ApplicationState:
             timestamp=time.time()
         )
 
-        def update_snapshot(self, snapshot: MetricsSnapshot) -> None:
-            """
-            Update the latest snapshot of system metrics.
-            """
-            self._latest_snapshot = snapshot
+    def update_snapshot(self, snapshot: MetricsSnapshot) -> None:
+        """
+        Update the latest snapshot of system metrics.
+        """
+        self._latest_snapshot = snapshot
 
-        def get_snapshot(self) -> MetricsSnapshot:
-            """
-            Retrieve the latest snapshot of system metrics.
-            """
-            return self._latest_snapshot
+    def get_snapshot(self) -> MetricsSnapshot:
+        """
+        Retrieve the latest snapshot of system metrics.
+        """
+        return self._latest_snapshot
 
-        def increment_in_flight(self) -> None:
-            self.in_flight_requests += 1
+    def increment_in_flight(self) -> None:
+        self.in_flight_requests += 1
 
-        def decrement_in_flight(self) -> None:
-            self.in_flight_requests = max(0, self.in_flight_requests - 1)
-            self.total_requests_served += 1
+    def decrement_in_flight(self) -> None:
+        self.in_flight_requests = max(0, self.in_flight_requests - 1)
+        self.total_requests_served += 1
