@@ -57,6 +57,8 @@ class BackgroundSampler:
                 # num_fds is POSIX/Linux only
                 fds = self._process.num_fds() if hasattr(self._process, "num_fds") else 0
 
+                route_snaps = self.state.build_route_snapshots()
+
                 snapshot = MetricsSnapshot(
                     cpu_percent=round(cpu, 2),
                     memory_rss_mb=round(rss_mb, 2),
@@ -65,7 +67,7 @@ class BackgroundSampler:
                     event_loop_lag_ms=round(lag_ms, 2),
                     in_flight_requests=self.state.in_flight_requests,
                     timestamp=time.time(),
-                    routes=self.state.build_route_snapshots()
+                    routes=route_snaps
                 )
 
                 self.state.update_snapshot(snapshot)

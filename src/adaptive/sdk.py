@@ -1,5 +1,5 @@
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator,Optional
+from typing import AsyncGenerator,Optional,Callable ,Optional, Union
 from fastapi import FastAPI
 
 from adaptive.config import AdaptiveConfig
@@ -7,6 +7,8 @@ from adaptive.core.state import ApplicationState
 from adaptive.monitoring.sampler import BackgroundSampler
 from adaptive.middleware.request_tracker import RequestTrackingMiddleware
 from adaptive.api.monitor import create_monitor_router
+from adaptive.profiling.enums import ResourceType
+from adaptive.profiling.decorator import track as _track
 
 class Adaptive:
     """
@@ -19,6 +21,16 @@ class Adaptive:
         self.state = ApplicationState()
         self.sampler = BackgroundSampler(self.state, self.config)
 
+    @staticmethod
+    def track(resource: Union[ResourceType, str], name: Optional[str] = None) -> Callable:
+        """
+        Instruments a function for resource tracking.
+        Usage:
+            @adaptive.track("database")
+            async def get_user(): ...
+        """
+        return _track(resource, name=name)
+
     def instrument(self, app: FastAPI) -> None:
         """
         Instruments a FastAPI application by:
@@ -27,7 +39,7 @@ class Adaptive:
         3. Exposing the /monitor route.
         """
         # 1. Mount ASGI Middleware
-        app.add_middleware(RequestTrackingMiddleware, state=self.state)
+        app.add_middleware(RequestTrackingMiddleware, state=self.state,fastapi_app=app)
 
         # 2. Mount /monitor Router
         app.include_router(create_monitor_router(self.state))
