@@ -1,24 +1,41 @@
+import threading
 import time
+from typing import Dict
 from adaptive.monitoring.models import MetricsSnapshot
+from adaptive.monitoring.route_metrics import RouteTracker, RouteSnapshot
 
 class ApplicationState:
     """
-    /monitor - O(1) endpoint to get the current state of the application
+    Maintains the state of the application
     """
 
-    def __init__(self) -> None:
+    def __init__(self, window_size: int = 1000) -> None:
+        self.window_size = window_size
+        self._lock = threading.Lock()
         self.in_flight_requests: int = 0
-        self.total_requests_served: int = 0
+        self._route_trackers: Dict[str, RouteTracker] = {}
+
         self._latest_snapshot: MetricsSnapshot = MetricsSnapshot(
             cpu_percent=0.0,
             memory_rss_mb=0.0,
             threads_count=0,
             open_file_descriptors=0,
-            in_flight_requests=0,
-            total_requests_served=0,
             event_loop_lag_ms=0.0,
-            timestamp=time.time()
+            in_flight_requests=0,
+            timestamp=time.time(),
+            routes={}
         )
+
+    def get_or_create_route_tracker(self, route_key: str) -> RouteTracker:
+        with self._lock:
+            if route_key not in self._route_trackers:
+                self._route_trackers[route_key] = RouteTracker(window_size=self.window_size)
+            return self._route_trackers[route_key]
+
+    def build_route_snapshots(self) -> Dict[str, RouteSnapshot]:
+        with self._lock:
+            trackers = list(self._route_trackers.items())
+        return {key: tracker.to_snapshot() for key, tracker in trackers}
 
     def update_snapshot(self, snapshot: MetricsSnapshot) -> None:
         """
@@ -33,8 +50,9 @@ class ApplicationState:
         return self._latest_snapshot
 
     def increment_in_flight(self) -> None:
-        self.in_flight_requests += 1
+        with self._lock:
+            self.in_flight_requests += 1
 
     def decrement_in_flight(self) -> None:
-        self.in_flight_requests = max(0, self.in_flight_requests - 1)
-        self.total_requests_served += 1
+        with self._lock:
+            self.in_flight_requests = max(0, self.in_flight_requests - 1)
