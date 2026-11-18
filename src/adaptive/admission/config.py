@@ -6,7 +6,7 @@ class AdmissionConfig:
     Configuration for the admission control system.
     """
     # System Overload
-    emergency_stop: float = 90.0
+    emergency_cpu_percent: float = 90.0
     emergency_loop_lag_ms: float = 50.0
 
     default_deadline_ms: float = 1000.0

@@ -7,12 +7,11 @@ from adaptive.config import AdaptiveConfig
 from adaptive.core.state import ApplicationState
 from adaptive.monitoring.models import MetricsSnapshot
 
-
 class BackgroundSampler:
     """
     Asynchronous daemon for sampling system metrics.
     """
-    def __init__(self, state: ApplicationState, config: AdaptiveConfig) -> None:
+    def __init__(self, state: ApplicationState, config: AdaptiveConfig ) -> None:
         self.state = state
         self.config = config
         self._task: Optional[asyncio.Task] = None# through event loop
@@ -57,8 +56,6 @@ class BackgroundSampler:
                 # num_fds is POSIX/Linux only
                 fds = self._process.num_fds() if hasattr(self._process, "num_fds") else 0
 
-                route_snaps = self.state.build_route_snapshots()
-
                 snapshot = MetricsSnapshot(
                     cpu_percent=round(cpu, 2),
                     memory_rss_mb=round(rss_mb, 2),
@@ -67,10 +64,10 @@ class BackgroundSampler:
                     event_loop_lag_ms=round(lag_ms, 2),
                     in_flight_requests=self.state.in_flight_requests,
                     timestamp=time.time(),
-                    routes=route_snaps
+                    routes={}
                 )
 
-                self.state.update_snapshot(snapshot)
+                self.state.update_base_system_snapshot(snapshot)
 
             except asyncio.CancelledError:
                 break

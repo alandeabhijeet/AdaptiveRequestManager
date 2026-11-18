@@ -2,7 +2,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import List , Dict , Tuple , Sequence
+from typing import List , Dict , Tuple , Sequence , Optional , Any
 from pydantic import BaseModel, Field
 
 from adaptive.profiling.models import ResourceProfileSnapshot, ResourceExecutionRecord
@@ -34,6 +34,10 @@ class RouteSnapshot(BaseModel):
     resources: Dict[str, ResourceProfileSnapshot] = Field(
         default_factory=dict,
         description="Resource profiles evaluated from the exact same requests above"
+    )
+    admission: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Optional admission control and circuit health state"
     )
 
 class RouteTracker:

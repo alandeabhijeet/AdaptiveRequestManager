@@ -1,14 +1,15 @@
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator,Optional,Callable ,Optional, Union
 from fastapi import FastAPI
-
 from adaptive.config import AdaptiveConfig
 from adaptive.core.state import ApplicationState
 from adaptive.monitoring.sampler import BackgroundSampler
-from adaptive.middleware.request_tracker import RequestTrackingMiddleware
+from adaptive.middleware.request_tracker import AdaptiveMiddleware
 from adaptive.api.monitor import create_monitor_router
 from adaptive.profiling.enums import ResourceType
 from adaptive.profiling.decorator import track as _track
+from adaptive.admission.config import AdmissionConfig
+from adaptive.admission.engine import AdmissionEngine
 
 class Adaptive:
     """
@@ -16,9 +17,11 @@ class Adaptive:
     It provides real-time monitoring of system and process metrics, allowing developers to track the performance of their applications.
     """
 
-    def __init__(self, config: Optional[AdaptiveConfig] = None) -> None:
+    def __init__(self, config: Optional[AdaptiveConfig] = None , admission_config: Optional[AdmissionConfig] = None) -> None:
         self.config = config or AdaptiveConfig()
+        self.admission_config = admission_config or AdmissionConfig()
         self.state = ApplicationState()
+        self.admission_engine = AdmissionEngine(self.state, self.admission_config)
         self.sampler = BackgroundSampler(self.state, self.config)
 
     @staticmethod
@@ -39,11 +42,10 @@ class Adaptive:
         3. Exposing the /monitor route.
         """
         # 1. Mount ASGI Middleware
-        app.add_middleware(RequestTrackingMiddleware, state=self.state,fastapi_app=app)
+        app.add_middleware(AdaptiveMiddleware, state=self.state,fastapi_app=app , admission_engine=self.admission_engine)
 
         # 2. Mount /monitor Router
-        app.include_router(create_monitor_router(self.state))
-
+        app.include_router(create_monitor_router(self.state, self.admission_engine))
         # 3. Chain Lifespan
         self._setup_lifespan(app)
 
