@@ -1,73 +1,85 @@
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator,Optional,Callable ,Optional, Union
+from typing import Any, AsyncGenerator, Callable, Optional, Union
+
 from fastapi import FastAPI
-from adaptive.config import AdaptiveConfig
-from adaptive.core.state import ApplicationState
-from adaptive.monitoring.sampler import BackgroundSampler
-from adaptive.middleware.request_tracker import AdaptiveMiddleware
-from adaptive.api.monitor import create_monitor_router
-from adaptive.profiling.enums import ResourceType
-from adaptive.profiling.decorator import track as _track
-from adaptive.admission.config import AdmissionConfig
+
 from adaptive.admission.engine import AdmissionEngine
+from adaptive.configuration.admission import AdmissionConfig
+from adaptive.configuration.models import AdaptiveConfig
+from adaptive.instrumentation.decorator import track as _track
+from adaptive.instrumentation.optional import optional as _optional
+from adaptive.instrumentation.types import ResourceType
+from adaptive.middleware.adaptive import AdaptiveMiddleware
+from adaptive.runtime.context import is_degraded
+from adaptive.runtime.state import ApplicationState
+from adaptive.system.sampler import BackgroundSampler
+
 
 class Adaptive:
-    """
-    Adaptive is a high-performance, non-blocking, and asynchronous request management system for FastAPI applications.
-    It provides real-time monitoring of system and process metrics, allowing developers to track the performance of their applications.
+    """Deadline-aware admission and graceful degradation for a FastAPI app.
+
+    Example:
+        adaptive = Adaptive()
+        adaptive.instrument(app)
+
+        @adaptive.optional(fallback_factory=list)
+        async def recommendations(user_id): ...
     """
 
-    def __init__(self, config: Optional[AdaptiveConfig] = None , admission_config: Optional[AdmissionConfig] = None) -> None:
+    def __init__(
+        self,
+        config: Optional[AdaptiveConfig] = None,
+        admission_config: Optional[AdmissionConfig] = None,
+    ) -> None:
         self.config = config or AdaptiveConfig()
         self.admission_config = admission_config or AdmissionConfig()
-        self.state = ApplicationState()
+        self.state = ApplicationState(self.config)
         self.admission_engine = AdmissionEngine(self.state, self.admission_config)
         self.sampler = BackgroundSampler(self.state, self.config)
 
     @staticmethod
-    def track(resource: Union[ResourceType, str], name: Optional[str] = None) -> Callable:
-        """
-        Instruments a function for resource tracking.
-        Usage:
-            @adaptive.track("database")
-            async def get_user(): ...
-        """
-        return _track(resource, name=name)
+    def track(resource: Union[ResourceType, str]) -> Callable:
+        """Count calls and errors of a function as ``cpu``, ``database``, or ``external`` work."""
+
+        return _track(resource)
+
+    @staticmethod
+    def optional(
+        fallback: Any = None,
+        *,
+        fallback_factory: Optional[Callable[[], Any]] = None,
+    ) -> Callable:
+        """Mark a function as optional work, skipped when a request is degraded."""
+
+        return _optional(fallback, fallback_factory=fallback_factory)
+
+    @staticmethod
+    def is_degraded() -> bool:
+        """True when the current request runs in DEGRADED mode (skip optional work)."""
+
+        return is_degraded()
 
     def instrument(self, app: FastAPI) -> None:
-        """
-        Instruments a FastAPI application by:
-        1. Registering the pure ASGI request tracking middleware.
-        2. Hooking into the application Lifespan context to manage the background sampler.
-        3. Exposing the /monitor route.
-        """
-        # 1. Mount ASGI Middleware
-        app.add_middleware(AdaptiveMiddleware, state=self.state,fastapi_app=app , admission_engine=self.admission_engine)
+        """Install the middleware and start the background sampler with the app."""
 
-        # 2. Mount /monitor Router
-        app.include_router(create_monitor_router(self.state, self.admission_engine))
-        # 3. Chain Lifespan
+        app.add_middleware(
+            AdaptiveMiddleware,
+            state=self.state,
+            fastapi_app=app,
+            admission_engine=self.admission_engine,
+        )
         self._setup_lifespan(app)
 
     def _setup_lifespan(self, app: FastAPI) -> None:
-        """
-        Preserves existing user-defined lifespans while attaching our background sampler.
-        """
         original_lifespan = app.router.lifespan_context
 
-        #wrapper around the application's lifetime.
         @asynccontextmanager
         async def combined_lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
             await self.sampler.start()
-            
             try:
-                if original_lifespan is not None:
-                    async with original_lifespan(application):
-                        yield
-                else:
+                async with original_lifespan(application):
                     yield
             finally:
-                # Shutdown
                 await self.sampler.stop()
 
         app.router.lifespan_context = combined_lifespan

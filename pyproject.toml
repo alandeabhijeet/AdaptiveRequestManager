@@ -1,28 +1,41 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "adaptive-request-manager"
 version = "0.1.0"
 description = "Adaptive Request Management SDK for FastAPI"
-authors = [{ name = "Backend Engineer" }]
+authors = [{ name = "Abhijeet A R" }]
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 dependencies = [
     "fastapi>=0.100.0",
     "starlette>=0.27.0",
     "psutil>=5.9.0",
     "pydantic>=2.0.0",
-    "uvicorn[standard]>=0.23.0"
+    "uvicorn[standard]>=0.23.0",
+    "anyio>=3.6",
 ]
 
 [project.optional-dependencies]
+monitoring = [
+    "uvicorn>=0.29",
+    "grpcio>=1.85.1",
+    "protobuf>=7.35.1",
+]
 dev = [
+    ""uvicorn[standard]>=0.23.0",
     "httpx>=0.24.0",
     "pytest>=7.4.0",
-    "pytest-asyncio>=0.21.0"
+    "pytest-asyncio>=0.21.0",
+    "grpcio>=1.85.1",
+    "grpcio-tools>=1.85.1",
+    "protobuf>=7.35.1"
 ]
+
+[tool.setuptools.package-data]
+"adaptive.monitoring.proto" = ["*.proto]
 
 [tool.setuptools.packages.find]
 where = ["src"]

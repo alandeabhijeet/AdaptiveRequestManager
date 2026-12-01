@@ -1,150 +1,203 @@
+import math
 import threading
-from typing import Optional , Dict , Tuple
+from typing import Dict, Optional, Tuple
+
 from starlette.types import Scope
 
-from adaptive.admission.config import AdmissionConfig # Thresholds and settings for admission control
-from adaptive.admission.models import AdmissionDecision, AdmissionReason, CircuitState
-from adaptive.admission.circuit import RouteCircuitBreaker # Probabilistic half-open circuit breaker for route health
-from adaptive.admission.estimator import estimate_execution_time
-from adaptive.admission.tracker import RouteAdmissionTracker, AdmissionStatsSnapshot # admission decisions per route.
-from adaptive.core.state import ApplicationState # system 
+from adaptive.admission.circuit import RouteCircuitBreaker
+from adaptive.admission.estimator import COLD_START_ESTIMATE_MS, Estimate, estimate_execution_time
+from adaptive.admission.models import (
+    EMPTY_EVIDENCE,
+    AdmissionDecision,
+    AdmissionReason,
+    CircuitAdmission,
+    CircuitPermit,
+    CircuitState,
+)
+from adaptive.admission.outcomes import CircuitOutcome
+from adaptive.configuration.admission import AdmissionConfig
+from adaptive.metrics.control import RouteControlSnapshot
+from adaptive.runtime.state import ApplicationState
+from adaptive.system.models import SystemMetricsSnapshot
+
+# Deadline headers in precedence order. Values are the remaining time budget in milliseconds.
+_DEADLINE_HEADERS = (b"x-request-deadline-ms", b"x-timeout-ms", b"x-request-timeout")
+_DEADLINE_HEADER_SET = frozenset(_DEADLINE_HEADERS)
 
 
 class AdmissionEngine:
-    """
-    Evaluates requests against system thresholds, route circuit states, and deadlines.
+    """Decide, before the handler runs: reject, accept FULL, or accept DEGRADED.
+
+    Checks run in this order:
+
+    1. Hard system limits (event-loop CPU, open files): reject.
+    2. Route circuit: reject while the route is failing; admit probes and
+       recovery traffic in controlled amounts.
+    3. Deadline and load: FULL, DEGRADED (skip ``@adaptive.optional`` work),
+       or reject when even the degraded estimate misses the deadline.
     """
 
-    def __init__(self , state : ApplicationState , config : Optional[AdmissionConfig] = None) -> None:
+    def __init__(self, state: ApplicationState, config: Optional[AdmissionConfig] = None) -> None:
         self._lock = threading.Lock()
         self.state = state
         self.config = config or AdmissionConfig()
+        self._circuits: Dict[str, RouteCircuitBreaker] = {}
 
-        self._circuits : Dict[str, RouteCircuitBreaker] = {}
-        self._trackers : Dict[str, RouteAdmissionTracker] = {}
+    def get_or_create_circuit(self, route_key: str) -> RouteCircuitBreaker:
+        """Return the route circuit; the lock is taken only on first creation."""
 
-    def get_or_create_circuit(self , route_key : str)-> RouteCircuitBreaker:
-        """
-        Retrieves or initializes a circuit breaker for the given route.
-        """
+        circuit = self._circuits.get(route_key)
+        if circuit is not None:
+            return circuit
         with self._lock:
-            if route_key not in self._circuits:
-                self._circuits[route_key] = RouteCircuitBreaker(route_key, self.config)
-            return self._circuits[route_key]
+            circuit = self._circuits.get(route_key)
+            if circuit is None:
+                circuit = self._circuits[route_key] = RouteCircuitBreaker(self.config.circuit)
+            return circuit
 
-    def get_or_create_tracker(self , route_key : str)-> RouteAdmissionTracker:
+    def circuits(self) -> Tuple[Tuple[str, RouteCircuitBreaker], ...]:
+        """Return a point-in-time copy of all route circuits, for monitoring.
+
+        Not called on the request path.
         """
-        Retrieves or initializes an admission tracker for the given route.
-        """
+
         with self._lock:
-            if route_key not in self._trackers:
-                self._trackers[route_key] = RouteAdmissionTracker()
-            return self._trackers[route_key]
+            return tuple(self._circuits.items())
 
-    def extract_deadline_ms(self , scope : Scope) -> float:
-        """
-        Extracts client deadline from standard timeout headers.
-        Falls back to configured default deadline.
+    def extract_deadline_ms(self, scope: Scope) -> Optional[float]:
+        """Read the first valid positive finite deadline header.
+
+        Falls back to ``default_deadline_ms``, which is None (no deadline) by default.
         """
 
-        headers = dict(scope.get("headers", [])) # Array of tuples to dict for easier access
-        for key in (b"x-request-deadline-ms", b"x-timeout-ms", b"x-request-timeout"):
-            if key in headers:
+        found: Optional[Dict[bytes, bytes]] = None
+        for key, value in scope.get("headers", ()):
+            if key in _DEADLINE_HEADER_SET:
+                if found is None:
+                    found = {}
+                found.setdefault(key, value)
+        if found:
+            for key in _DEADLINE_HEADERS:
+                raw = found.get(key)
+                if raw is None:
+                    continue
                 try:
-                    return float(headers[key].decode("latin-1"))
+                    value = float(raw.decode("latin-1"))
                 except ValueError:
-                    pass
+                    continue
+                if math.isfinite(value) and value > 0:
+                    return value
         return self.config.default_deadline_ms
 
     def evaluate(self, scope: Scope, route_key: str) -> AdmissionDecision:
-        """
-        4-Tier Admission Waterfall.
-        """
-        circuit = self.get_or_create_circuit(route_key)
-        tracker = self.get_or_create_tracker(route_key)
+        """Return the admission decision for one request."""
 
-        system_snapshot = self.state.get_snapshot()
-        route_tracker = self.state.get_route_tracker_if_exists(route_key)
-        route_snapshot = route_tracker.to_snapshot() if route_tracker else None
-
-        # Synchronize circuit breaker state with latest window error rates
-        circuit_state = circuit.evaluate_state(route_snapshot) if route_snapshot else CircuitState.HEALTHY
         deadline_ms = self.extract_deadline_ms(scope)
-
-        # Tier 1: Emergency System Shedding
-        
-        if (system_snapshot.cpu_percent >= self.config.emergency_cpu_percent or 
-            system_snapshot.event_loop_lag_ms >= self.config.emergency_loop_lag_ms):
-            decision = AdmissionDecision(
-                accepted=False,
-                reason=AdmissionReason.SYSTEM_OVERLOADED,
-                estimated_duration_ms=0.0,
-                remaining_deadline_ms=deadline_ms,
-                circuit_state=circuit_state,
-                is_probe=False
-            )
-            tracker.record_decision(decision.reason, accepted=False)
-            return decision
-
-        # Tier 2: Route Circuit State & Probabilistic Probing
-        
-        if circuit_state == CircuitState.SHEDDING:
-            current_in_flight = route_snapshot.in_flight if route_snapshot else 0
-            if circuit.should_allow_probe(in_flight=current_in_flight):
-                # Allowed through as an active trial probe
-                decision = AdmissionDecision(
-                    accepted=True,
-                    reason=AdmissionReason.PROBE_ACCEPTED,
-                    estimated_duration_ms=10.0,
-                    remaining_deadline_ms=deadline_ms,
-                    circuit_state=circuit_state,
-                    is_probe=True
-                )
-                tracker.record_decision(decision.reason, accepted=True)
-                return decision
-            else:
-                # Shed excess traffic during failure state
-                decision = AdmissionDecision(
-                    accepted=False,
-                    reason=AdmissionReason.CIRCUIT_SHEDDING,
-                    estimated_duration_ms=0.0,
-                    remaining_deadline_ms=deadline_ms,
-                    circuit_state=circuit_state,
-                    is_probe=False
-                )
-                tracker.record_decision(decision.reason, accepted=False)
-                return decision
-
-        # Tier 3: Deadline Feasibility Check (T_est vs. Deadline)
-        
-        t_est = estimate_execution_time(route_snapshot, system_snapshot, self.config)
-        
-        if t_est > deadline_ms:
-            decision = AdmissionDecision(
-                accepted=False,
-                reason=AdmissionReason.DEADLINE_EXCEEDED,
-                estimated_duration_ms=t_est,
-                remaining_deadline_ms=deadline_ms,
-                circuit_state=circuit_state,
-                is_probe=False
-            )
-            tracker.record_decision(decision.reason, accepted=False)
-            return decision
-
-        # Tier 4: Request Admitted
-        
-        decision = AdmissionDecision(
-            accepted=True,
-            reason=AdmissionReason.ACCEPTED,
-            estimated_duration_ms=t_est,
-            remaining_deadline_ms=deadline_ms,
-            circuit_state=circuit_state,
-            is_probe=False
-        )
-        tracker.record_decision(decision.reason, accepted=True)
-        return decision
-
-    def get_admission_snapshot(self, route_key: str) -> AdmissionStatsSnapshot:
+        system = self.state.get_system_snapshot()
         circuit = self.get_or_create_circuit(route_key)
-        tracker = self.get_or_create_tracker(route_key)
-        return tracker.to_snapshot(circuit.state)
+
+        fd_usage = system.fd_usage_percent
+        if system.cpu_percent >= self.config.emergency_cpu_percent or (
+            fd_usage is not None and fd_usage >= self.config.emergency_fd_percent
+        ):
+            return self._rejection(AdmissionReason.SYSTEM_OVERLOADED, circuit, deadline_ms, 0.0)
+
+        route_tracker = self.state.get_route_tracker_if_exists(route_key)
+        if route_tracker is None:
+            route_control, evidence = None, EMPTY_EVIDENCE
+        else:
+            route_control, evidence = route_tracker.control_view()
+        allowed, circuit_admission, permit = circuit.admit(evidence)
+        if not allowed:
+            return self._rejection(AdmissionReason.CIRCUIT_OPEN, circuit, deadline_ms, 0.0)
+
+        if circuit_admission == CircuitAdmission.PROBE:
+            # A probe tests whether the route works again, so it always runs in full.
+            return AdmissionDecision(
+                True,
+                AdmissionReason.PROBE_ACCEPTED,
+                COLD_START_ESTIMATE_MS,
+                deadline_ms,
+                circuit.state,
+                permit,
+            )
+
+        estimate = estimate_execution_time(route_control, system, self.config)
+        degraded = self._choose_mode(estimate, route_control, system, deadline_ms)
+        if degraded is None:
+            if permit is not None:
+                circuit.complete(permit, CircuitOutcome.NEUTRAL, evidence)
+            return self._rejection(
+                AdmissionReason.DEADLINE_EXCEEDED, circuit, deadline_ms, estimate.degraded_ms
+            )
+
+        reason = (
+            AdmissionReason.RECOVERY_ACCEPTED
+            if circuit_admission == CircuitAdmission.RECOVERY
+            else AdmissionReason.ACCEPTED
+        )
+        estimated_ms = estimate.degraded_ms if degraded else estimate.full_ms
+        return AdmissionDecision(
+            True, reason, estimated_ms, deadline_ms, circuit.state, permit, degraded
+        )
+
+    def complete_circuit_request(
+        self,
+        route_key: str,
+        permit: CircuitPermit,
+        outcome: CircuitOutcome,
+    ) -> CircuitState:
+        """Release a probe or recovery permit after the route completion is recorded.
+
+        Normal requests carry no permit and must not call this method.
+        """
+
+        circuit = self.get_or_create_circuit(route_key)
+        route_tracker = self.state.get_route_tracker_if_exists(route_key)
+        evidence = route_tracker.circuit_evidence() if route_tracker is not None else EMPTY_EVIDENCE
+        state, stage_started = circuit.complete(permit, outcome, evidence)
+        if stage_started and route_tracker is not None:
+            route_tracker.reset_stage_evidence()
+        return state
+
+    def _choose_mode(
+        self,
+        estimate: Estimate,
+        route: Optional[RouteControlSnapshot],
+        system: SystemMetricsSnapshot,
+        deadline_ms: Optional[float],
+    ) -> Optional[bool]:
+        """Return False for FULL, True for DEGRADED, or None to reject.
+
+        1. Full fits the deadline and load is normal            -> FULL
+        2. Route has optional work and degraded estimate fits   -> DEGRADED
+        3. Full fits (load is high, but nothing can be skipped) -> FULL
+        4. Otherwise                                            -> reject
+
+        Without a deadline every estimate "fits", so only load can degrade.
+        """
+
+        full_fits = deadline_ms is None or estimate.full_ms <= deadline_ms
+        can_degrade = route is not None and route.has_optional_work
+        under_pressure = (
+            system.cpu_percent >= self.config.degrade_cpu_percent
+            or system.thread_pool_usage >= self.config.degrade_thread_pool_usage
+        )
+        if full_fits and not (under_pressure and can_degrade):
+            return False
+        if can_degrade and (deadline_ms is None or estimate.degraded_ms <= deadline_ms):
+            return True
+        if full_fits:
+            return False
+        return None
+
+    @staticmethod
+    def _rejection(
+        reason: AdmissionReason,
+        circuit: RouteCircuitBreaker,
+        deadline_ms: Optional[float],
+        estimated_ms: float,
+    ) -> AdmissionDecision:
+        """Build a rejected decision; the request never reaches the handler."""
+
+        return AdmissionDecision(False, reason, estimated_ms, deadline_ms, circuit.state)
